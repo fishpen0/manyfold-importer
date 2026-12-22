@@ -54,10 +54,11 @@ After installing, open the extension's **Settings** (the options page) and confi
 
 1. **Instance URL** — the base URL of your Manyfold instance, e.g. `https://manyfold.example.com`.
 2. **OAuth Client ID / Secret** — in Manyfold, go to **Settings → OAuth Applications** and create an
-   application. Set the redirect URI to `https://localhost` and grant the `read write` scopes.
+   application. Set the redirect URI to `https://localhost` and grant the `public`, `read`, `write`, and `upload` scopes.
    Paste the generated client ID and secret here.
-3. **Default Collection ID** *(optional)* — the numeric ID from a collection's URL
-   (`/collections/`**`42`**) to file imports into automatically. Leave blank to skip.
+3. **Default Collection ID** *(optional)* — the collection to file imports into automatically, written as the
+   path from its URL (e.g. `/collections/abc123`). After **Test Connection**, you can click a collection's
+   ID in the list to fill this in. Leave blank to skip.
 4. Click **Test Connection** to confirm Manyfold accepts the credentials.
 
 You can also tune import behavior (which profiles to select by default, single-model vs.

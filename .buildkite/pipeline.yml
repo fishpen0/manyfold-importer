@@ -1,0 +1,19 @@
+# Runs on the homelab Buildkite stack (agent-stack-k8s, arm64 pods).
+#
+# This repo is public and those runners are private: keep "Allow builds from
+# third-party forked repositories" OFF in the pipeline's GitHub settings. A fork
+# can edit this file, so a condition here would not protect them.
+agents:
+  queue: kubernetes
+
+steps:
+  - label: ":vitest: test"
+    key: test
+    image: node:26-trixie
+    timeout_in_minutes: 10
+    # The stack sets pnpm_config_registry to its npm cache; npm needs its own
+    # variable. `$$` escapes Buildkite's upload-time interpolation.
+    command: |
+      export npm_config_registry="$${pnpm_config_registry:-https://registry.npmjs.org/}"
+      npm ci
+      npm test

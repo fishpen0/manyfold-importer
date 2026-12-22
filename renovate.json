@@ -1,10 +1,15 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
+  "platformAutomerge": false,
   "packageRules": [
     {
       "matchPackageNames": ["vitest", "@vitest/coverage-v8"],
       "groupName": "vitest"
+    },
+    {
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true
     },
     {
       "matchUpdateTypes": ["major"],

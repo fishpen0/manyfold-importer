@@ -234,10 +234,7 @@ describe("popup: actions", () => {
     expect($("errorMessage").textContent).toBe("Upload failed.");
   });
 
-  // Known bug: the background answers START_UPLOAD with the bare duplicate state,
-  // which has no `success` flag, so startUpload() replaces the duplicate view
-  // (and its Import Anyway button) with "Upload failed.". Drop `.fails` once fixed.
-  it.fails("keeps the duplicate view after an upload finds a duplicate", async () => {
+  it("keeps the duplicate view after an upload finds a duplicate", async () => {
     await openPopup(
       { status: "ready", modelData: model() },
       {

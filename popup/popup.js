@@ -246,7 +246,8 @@ async function startUpload() {
 
   // State updates come via the message listener; this handles the case
   // where the popup re-opens after a completed upload
-  if (result?.success) applyState(result);
+  // (a duplicate is a prompt for the user, not a failure, so it has no success flag)
+  if (result?.success || result?.status === "duplicate") applyState(result);
   else if (result && !result.success) {
     $("errorMessage").textContent = result.error ?? "Upload failed.";
     showView("error");

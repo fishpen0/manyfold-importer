@@ -1,27 +1,14 @@
 /**
  * Tests for content-scripts/base-scraper.js
  *
- * base-scraper is a classic content script — it assigns to window.ManyfoldScraper
- * rather than using ES module exports. We load it by evaling the file text inside
- * Vitest's happy-dom environment (where window exists), which is exactly what the
- * browser would do when injecting the script into a page.
+ * base-scraper is a classic content script: it assigns to window.ManyfoldScraper
+ * rather than exporting. Importing it for its side effect (instead of eval-ing the
+ * source) lets v8 attribute coverage to the file.
  */
-import { readFileSync } from "fs";
-import { resolve, dirname } from "path";
-import { fileURLToPath } from "url";
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect } from "vitest";
+import "../content-scripts/base-scraper.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const src = readFileSync(
-  resolve(__dirname, "../content-scripts/base-scraper.js"),
-  "utf8"
-);
-
-// Execute the script once — sets window.ManyfoldScraper
-// eslint-disable-next-line no-eval
-eval(src);
-
-const { normalizeLicense, get, readNextData } = window.ManyfoldScraper;
+const { normalizeLicense, get, readNextData, reportModelData } = window.ManyfoldScraper;
 
 // ---------------------------------------------------------------------------
 // normalizeLicense()
@@ -137,5 +124,17 @@ describe("readNextData()", () => {
     expect(readNextData()).toBeNull();
 
     document.body.removeChild(el);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// reportModelData()
+// ---------------------------------------------------------------------------
+
+describe("reportModelData()", () => {
+  it("sends the model to the background as a SCRAPE_RESULT", () => {
+    const modelData = { title: "Benchy" };
+    reportModelData(modelData);
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({ type: "SCRAPE_RESULT", modelData });
   });
 });

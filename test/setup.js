@@ -1,25 +1,40 @@
-// Stub out browser.* globals used by content scripts and the service worker.
-// Tests that need more specific behaviour override these per-test with vi.fn().
-import { vi } from "vitest";
+// Stub out browser.* globals used by the extension scripts. Rebuilt before every
+// test so call history and per-test overrides never leak between tests.
+import { beforeEach, vi } from "vitest";
 
-global.browser = {
-  runtime: {
-    sendMessage: vi.fn().mockResolvedValue(undefined),
-  },
-  storage: {
-    session: {
-      get: vi.fn().mockResolvedValue({}),
-      set: vi.fn().mockResolvedValue(undefined),
-      remove: vi.fn().mockResolvedValue(undefined),
+function createBrowser() {
+  return {
+    runtime: {
+      sendMessage: vi.fn().mockResolvedValue(undefined),
+      openOptionsPage: vi.fn(),
+      onMessage: { addListener: vi.fn() },
     },
-    sync: {
-      get: vi.fn().mockResolvedValue({}),
+    storage: {
+      session: {
+        get: vi.fn().mockResolvedValue({}),
+        set: vi.fn().mockResolvedValue(undefined),
+        remove: vi.fn().mockResolvedValue(undefined),
+      },
+      sync: {
+        // Like the real API: unset keys resolve to the defaults passed in.
+        get: vi.fn(async (defaults) => ({ ...defaults })),
+        set: vi.fn().mockResolvedValue(undefined),
+      },
     },
-  },
-  action: {
-    setBadgeText: vi.fn().mockResolvedValue(undefined),
-    setBadgeBackgroundColor: vi.fn().mockResolvedValue(undefined),
-  },
-  tabs: { onUpdated: { addListener: vi.fn() } },
-  scripting: { executeScript: vi.fn().mockResolvedValue(undefined) },
-};
+    action: {
+      setBadgeText: vi.fn().mockResolvedValue(undefined),
+      setBadgeBackgroundColor: vi.fn().mockResolvedValue(undefined),
+    },
+    tabs: {
+      query: vi.fn().mockResolvedValue([{ id: 1 }]),
+      reload: vi.fn(),
+      onUpdated: { addListener: vi.fn() },
+    },
+    scripting: { executeScript: vi.fn().mockResolvedValue(undefined) },
+  };
+}
+
+global.browser = createBrowser();
+beforeEach(() => {
+  global.browser = createBrowser();
+});

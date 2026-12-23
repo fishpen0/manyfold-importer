@@ -6,7 +6,12 @@ export default defineConfig({
     setupFiles: ["./test/setup.js"],
     coverage: {
       provider: "v8",
-      include: ["background/**/*.js", "content-scripts/**/*.js"],
+      include: [
+        "background/**/*.js",
+        "content-scripts/**/*.js",
+        "options/**/*.js",
+        "popup/**/*.js",
+      ],
     },
   },
 });

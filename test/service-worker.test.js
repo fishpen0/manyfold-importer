@@ -3,29 +3,12 @@
 // Drives the background script through its real entry points (runtime messages
 // and tab events), faking only browser.* and the network.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { MANYFOLD, INSTANCE_API, file, model, json, status, installNetwork } from "./import-fixtures.js";
 
 const TAB = 1;
-const MANYFOLD = "https://manyfold.example.com";
-const INSTANCE_API = "https://makerworld.com/api/v1/design-service/instance";
 const SCRIPTS = ["content-scripts/base-scraper.js", "content-scripts/makerworld.js"];
 
 let routes, requests, settings;
-
-const json = (body, init) => Response.json(body, init);
-const status = (code) => () => new Response("nope", { status: code });
-
-const file = (id, extra = {}) => ({ instanceId: id, name: `Profile ${id}`, fileExt: "3mf", downloadUrl: null, ...extra });
-const model = (overrides = {}) => ({
-  title: "Benchy",
-  description: "A boat",
-  sourceUrl: "https://makerworld.com/en/models/123",
-  creator: { name: "Ada" },
-  license: "CC-BY-4.0",
-  tags: ["boat"],
-  coverImageUrl: null,
-  files: [file(10)],
-  ...overrides,
-});
 
 async function loadWorker() {
   vi.resetModules();
@@ -46,28 +29,7 @@ beforeEach(async () => {
   settings = { manyfoldUrl: MANYFOLD, oauthClientId: "id", oauthClientSecret: "secret" };
   browser.storage.sync.get.mockImplementation(async (defaults) => ({ ...defaults, ...settings }));
 
-  // Happy-path network; tests override individual routes.
-  routes = {
-    [`POST ${MANYFOLD}/oauth/token`]: () => json({ access_token: "tok", expires_in: 3600 }),
-    [`GET ${MANYFOLD}/models`]: () => json({ member: [] }),
-    [`GET ${MANYFOLD}/collections`]: () => json({ member: [] }),
-    [`POST ${MANYFOLD}/collections`]: () => json({ "@id": "http://localhost:3214/collections/new" }),
-    [`POST ${MANYFOLD}/upload`]: () => new Response(null, { status: 201, headers: { Location: "/upload/1" } }),
-    [`PATCH ${MANYFOLD}/upload/1`]: () => new Response(null, { status: 204 }),
-    [`POST ${MANYFOLD}/models`]: () => new Response(null, { status: 202 }),
-    [`GET ${INSTANCE_API}/10/f3mf`]: () => json({ name: "ten.3mf", url: "https://cdn.example.com/10" }),
-    [`GET ${INSTANCE_API}/11/f3mf`]: () => json({ name: "eleven.3mf", url: "https://cdn.example.com/11" }),
-    "GET https://cdn.example.com/10": () => new Response("ten"),
-    "GET https://cdn.example.com/11": () => new Response("eleven"),
-    "GET https://cdn.example.com/cover.jpg": () => new Response("jpg"),
-  };
-  requests = [];
-  vi.stubGlobal("fetch", async (url, { method = "GET", body } = {}) => {
-    const key = `${method} ${url}`;
-    requests.push({ key, body });
-    if (!routes[key]) throw new Error(`Unexpected request: ${key}`);
-    return routes[key]();
-  });
+  ({ routes, requests } = installNetwork());
 
   await loadWorker();
 });
@@ -233,13 +195,12 @@ describe("START_UPLOAD: single model", () => {
         json({ member: [{ "@id": "http://localhost:3214/models/abc", name: "Benchy" }] });
     });
 
-    it("stops and links to it, without persisting file blobs", async () => {
+    it("stops and links to it", async () => {
       expect(await upload()).toMatchObject({ status: "duplicate", existingUrl: `${MANYFOLD}/models/abc` });
       expect(importedModels()).toEqual([]);
 
       const saved = browser.storage.session.set.mock.lastCall[0][`tabState_${TAB}`];
-      expect(saved.downloadedFiles).toHaveLength(1);
-      expect(saved.downloadedFiles[0]).not.toHaveProperty("blob");
+      expect(saved).not.toHaveProperty("downloadedFiles");
     });
 
     it("imports anyway when told to skip the check", async () => {

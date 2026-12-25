@@ -16,11 +16,19 @@ async function run({ importId, tabId, modelData, settings }) {
     settings,
     onProgress: (progress) => report({ type: "IMPORT_PROGRESS", importId, tabId, progress }),
   });
-  report({ type: "IMPORT_FINISHED", importId, tabId, state });
+  // The worker counts the import as running until it hears this, so keep trying
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (await report({ type: "IMPORT_FINISHED", importId, tabId, state })) return;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
 }
 
-function report(message) {
-  browser.runtime.sendMessage(message).catch((e) => {
+async function report(message) {
+  try {
+    await browser.runtime.sendMessage(message);
+    return true;
+  } catch (e) {
     console.warn(`[Manyfold] Could not deliver ${message.type}:`, e.message);
-  });
+    return false;
+  }
 }

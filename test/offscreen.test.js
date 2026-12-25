@@ -55,4 +55,18 @@ describe("offscreen page", () => {
     await vi.waitFor(() => expect(sent("IMPORT_FINISHED")).toHaveLength(1));
     expect(JSON.stringify(console.warn.mock.calls)).not.toContain("secret");
   });
+
+  it("retries the result until it is delivered", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const realSetTimeout = setTimeout;
+    vi.stubGlobal("setTimeout", (fn) => realSetTimeout(fn, 0));
+    let failures = 2;
+    browser.runtime.sendMessage.mockImplementation(async ({ type }) => {
+      if (type === "IMPORT_FINISHED" && failures-- > 0) throw new Error("no receiver");
+    });
+    await listener(job);
+    await vi.waitFor(() => expect(sent("IMPORT_FINISHED")).toHaveLength(3));
+    await new Promise((r) => realSetTimeout(r, 20));
+    expect(sent("IMPORT_FINISHED")).toHaveLength(3);
+  });
 });

@@ -263,7 +263,9 @@ URLs at `?` to see just the path structure.
 2. Produce the normalized `ModelData` object and call `reportModelData(...)`.
 3. Add the site's URL pattern to `manifest.json` content_scripts.
 4. Add the site's host to `host_permissions`.
-5. If the site's API needs more than session cookies, document why in this file.
+5. Extend `designIdOf` in `background/active-imports.js` to recognise the site's model
+   URLs. Without it, a reload mid-import offers Send again.
+6. If the site's API needs more than session cookies, document why in this file.
 
 ## Open follow-ups
 

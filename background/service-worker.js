@@ -1,4 +1,7 @@
 import { runImport } from "./importer.js";
+import { designIdOf, findImport, getImport, removeImport, saveImport } from "./active-imports.js";
+
+const INTERRUPTED = "Import was interrupted. Check Manyfold before retrying.";
 
 // Message router — all cross-component communication goes through here
 browser.runtime.onMessage.addListener((message, sender) => {
@@ -7,17 +10,26 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   switch (message.type) {
     case "GET_PAGE_STATE":
-      return handleGetPageState(tabId);
+      return serialize(() => handleGetPageState(tabId));
     case "START_UPLOAD":
       return handleStartUpload(message.modelData, tabId);
     case "SCRAPE_RESULT":
-      return handleScrapeResult(message.modelData, tabId, message.error, message.needsReload);
+      return serialize(() => handleScrapeResult(message, tabId, sender.tab?.url));
     case "RESCAN_TAB":
       return handleRescanTab(tabId);
     default:
       console.warn("[Manyfold] Unknown message type:", message.type);
   }
 });
+
+// Everything that changes tab or import state runs here, one at a time, so a slow
+// write can't land after a later one. Never hold it for the length of an import.
+let queue = Promise.resolve();
+function serialize(fn) {
+  const result = queue.then(fn);
+  queue = result.catch(() => {});
+  return result;
+}
 
 // In-memory cache for the current service worker lifetime.
 // Backed by storage.session so state survives worker restarts (Firefox 115+, Chrome 102+).
@@ -45,31 +57,35 @@ async function clearTabState(tabId) {
 }
 
 async function handleGetPageState(tabId) {
-  return (await getTabState(tabId)) ?? { status: "idle" };
+  const state = await getTabState(tabId);
+  if (state?.status === "uploading") {
+    const record = await getImport(state.importId);
+    if (!record || !(await isRunning(record))) {
+      if (record) await removeImport(record.importId);
+      await setErrorState(tabId, INTERRUPTED);
+      return getTabState(tabId);
+    }
+  }
+  return state ?? { status: "idle" };
 }
 
-async function handleScrapeResult(modelData, tabId, error, needsReload = false) {
-  if (!modelData) {
-    if (needsReload) {
-      const state = { status: "needs_reload" };
-      await setTabState(tabId, state);
-      notifyPopup(tabId, state);
-      await browser.action.setBadgeText({ text: "↺", tabId });
-      await browser.action.setBadgeBackgroundColor({ color: "#f59e0b", tabId });
-    } else {
-      const state = { status: "error", error: error ?? "Scraper returned no data." };
-      await setTabState(tabId, state);
-      notifyPopup(tabId, state);
-      await browser.action.setBadgeText({ text: "!", tabId });
-      await browser.action.setBadgeBackgroundColor({ color: "#ef4444", tabId });
-    }
-    return;
+async function handleScrapeResult({ modelData, error, needsReload }, tabId, pageUrl) {
+  const record = await findImport(tabId, designIdOf(modelData?.sourceUrl ?? pageUrl));
+  if (record) {
+    if (await isRunning(record)) return showImport(record);
+    await removeImport(record.importId);
+    return setErrorState(tabId, INTERRUPTED);
   }
-  const state = { status: "ready", modelData };
-  await setTabState(tabId, state);
-  notifyPopup(tabId, state);
-  await browser.action.setBadgeText({ text: "↑", tabId });
-  await browser.action.setBadgeBackgroundColor({ color: "#22c55e", tabId });
+
+  if (modelData) {
+    await showState(tabId, { status: "ready", modelData });
+    await setBadge(tabId, "↑", "#22c55e");
+  } else if (needsReload) {
+    await showState(tabId, { status: "needs_reload" });
+    await setBadge(tabId, "↺", "#f59e0b");
+  } else {
+    await setErrorState(tabId, error ?? "Scraper returned no data.");
+  }
 }
 
 async function handleRescanTab(tabId) {
@@ -79,8 +95,16 @@ async function handleRescanTab(tabId) {
       files: ["content-scripts/base-scraper.js", "content-scripts/makerworld.js"],
     });
   } catch (e) {
-    setErrorState(tabId, `Could not scan page: ${e.message}`);
+    await serialize(() => setErrorState(tabId, `Could not scan page: ${e.message}`));
   }
+}
+
+// Imports running in this background script. Empty after a restart, which is how
+// a record left in storage is recognised as interrupted.
+const running = new Set();
+
+async function isRunning({ importId }) {
+  return running.has(importId);
 }
 
 async function handleStartUpload(modelData, tabId) {
@@ -89,17 +113,63 @@ async function handleStartUpload(modelData, tabId) {
     return { success: false, error: "Manyfold is not configured. Open extension options." };
   }
 
-  await setTabState(tabId, { status: "uploading", progress: "Starting…", modelData });
+  const { importId, error } = await serialize(() => beginImport(modelData, tabId));
+  if (error) return { success: false, error };
+
   const state = await runImport({
     modelData,
     settings,
-    onProgress: (progress) => notifyPopup(tabId, { status: "uploading", progress }),
+    onProgress: (progress) => {
+      serialize(() => recordProgress(importId, progress)).catch((e) =>
+        console.warn("[Manyfold] Could not save progress:", e.message)
+      );
+    },
   });
-
-  await setTabState(tabId, state);
-  notifyPopup(tabId, state);
-  await setResultBadge(tabId, state);
+  await serialize(() => finishImport(importId, state));
   return toReply(state);
+}
+
+async function beginImport(modelData, tabId) {
+  const designId = designIdOf(modelData.sourceUrl);
+  const existing = await findImport(tabId, designId);
+  if (existing) {
+    if (await isRunning(existing)) return { error: "This model is already being imported." };
+    await removeImport(existing.importId);
+  }
+
+  const record = { importId: crypto.randomUUID(), tabId, designId, modelData, progress: "Starting…" };
+  await saveImport(record);
+  await showState(tabId, uploadingState(record));
+  running.add(record.importId);
+  return { importId: record.importId };
+}
+
+async function recordProgress(importId, progress) {
+  const record = await getImport(importId);
+  if (!record) return;
+  const updated = { ...record, progress };
+  await saveImport(updated);
+  // The tab may have moved on to another page or import since
+  if ((await getTabState(record.tabId))?.importId === importId) {
+    await showState(record.tabId, uploadingState(updated));
+  }
+}
+
+async function finishImport(importId, state) {
+  running.delete(importId);
+  const record = await getImport(importId);
+  if (!record) return;
+  await removeImport(importId);
+
+  const { tabId, modelData } = record;
+  const current = await getTabState(tabId);
+  if (current?.status === "uploading" && current.importId !== importId) {
+    console.log("[Manyfold] Import finished in the background:", modelData.title, state.status);
+    return;
+  }
+  await showState(tabId, state);
+  const badge = RESULT_BADGES[state.status];
+  if (badge) await setBadge(tabId, badge.text, badge.color);
 }
 
 const RESULT_BADGES = {
@@ -108,11 +178,27 @@ const RESULT_BADGES = {
   error: { text: "!", color: "#ef4444" },
 };
 
-async function setResultBadge(tabId, state) {
-  const badge = RESULT_BADGES[state.status];
-  if (!badge) return;
-  await browser.action.setBadgeText({ text: badge.text, tabId });
-  await browser.action.setBadgeBackgroundColor({ color: badge.color, tabId });
+function uploadingState({ importId, progress, modelData }) {
+  return { status: "uploading", importId, progress, modelData };
+}
+
+async function showImport(record) {
+  await showState(record.tabId, uploadingState(record));
+  await setBadge(record.tabId, "↑", "#22c55e");
+}
+
+async function showState(tabId, state) {
+  await setTabState(tabId, state);
+  notifyPopup(tabId, state);
+}
+
+async function setBadge(tabId, text, color) {
+  try {
+    await browser.action.setBadgeText({ text, tabId });
+    if (color) await browser.action.setBadgeBackgroundColor({ color, tabId });
+  } catch (e) {
+    console.warn("[Manyfold] Could not set badge:", e.message); // The tab may be closed
+  }
 }
 
 function toReply(state) {
@@ -122,12 +208,8 @@ function toReply(state) {
 }
 
 async function setErrorState(tabId, error) {
-  const state = { status: "error", error };
-  await setTabState(tabId, state);
-  notifyPopup(tabId, state);
-  browser.action.setBadgeText({ text: "!", tabId });
-  browser.action.setBadgeBackgroundColor({ color: "#ef4444", tabId });
-  return { success: false, error };
+  await showState(tabId, { status: "error", error });
+  await setBadge(tabId, "!", "#ef4444");
 }
 
 function notifyPopup(tabId, state) {
@@ -156,10 +238,21 @@ const pendingSpaCheck = new Map();
 // We schedule a re-injection after 500ms and cancel it if a real page load starts first.
 browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.url) {
-    await clearTabState(tabId);
-    browser.action.setBadgeText({ text: "", tabId });
+    const stillImporting = await serialize(async () => {
+      const record = await findImport(tabId, designIdOf(changeInfo.url));
+      if (record && (await isRunning(record))) {
+        await showImport(record);
+        return true;
+      }
+      await clearTabState(tabId);
+      await setBadge(tabId, "");
+      return false;
+    });
 
-    if (/https:\/\/makerworld\.com\/.*\/models\/\d+/.test(changeInfo.url)) {
+    if (stillImporting) {
+      clearTimeout(pendingSpaCheck.get(tabId));
+      pendingSpaCheck.delete(tabId);
+    } else if (designIdOf(changeInfo.url)) {
       const existing = pendingSpaCheck.get(tabId);
       if (existing) clearTimeout(existing);
 

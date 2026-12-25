@@ -311,6 +311,194 @@ describe("START_UPLOAD: collection", () => {
   });
 });
 
+describe("while an import is running", () => {
+  const INTERRUPTED = "Import was interrupted. Check Manyfold before retrying.";
+  const PAGE = "https://makerworld.com/en/models/123-benchy";
+  const OTHER_PAGE = "https://makerworld.com/en/models/456-other";
+  const other = () =>
+    model({ title: "Other", sourceUrl: "https://makerworld.com/en/models/456", files: [file(11)] });
+
+  let gates;
+
+  beforeEach(() => {
+    gates = [];
+    routes[`PATCH ${MANYFOLD}/upload/1`] = async () => {
+      await gates.shift();
+      return new Response(null, { status: 204 });
+    };
+  });
+
+  /** Hold the next file upload until the returned function is called. */
+  function blockUpload() {
+    let release;
+    gates.push(new Promise((r) => (release = r)));
+    return release;
+  }
+
+  const scrape = (modelData, extra = {}, url = PAGE) =>
+    send({ type: "SCRAPE_RESULT", modelData, ...extra }, { tab: { id: TAB, url } });
+  const uploadsStarted = (n) =>
+    vi.waitFor(() => expect(requested(`PATCH ${MANYFOLD}/upload/1`)).toHaveLength(n));
+  const importKeys = async () =>
+    Object.keys(await browser.storage.session.get(null)).filter((key) => key.startsWith("import_"));
+
+  /** Start an import and wait until its file upload is being held. */
+  async function startBlocked(modelData = model()) {
+    const release = blockUpload();
+    const before = requested(`PATCH ${MANYFOLD}/upload/1`).length;
+    const result = upload(modelData);
+    await uploadsStarted(before + 1);
+    return { release, result, state: await pageState() };
+  }
+
+  it("saves progress for a reopened popup", async () => {
+    const { release, result, state } = await startBlocked();
+    expect(state).toMatchObject({ status: "uploading", progress: "Uploading 1 file(s)…" });
+    release();
+    expect((await result).success).toBe(true);
+    expect(await importKeys()).toEqual([]);
+  });
+
+  it("keeps progress after a reload", async () => {
+    const { release, result, state } = await startBlocked();
+    await scrape(model());
+    expect(await pageState()).toEqual(state);
+    release();
+    await result;
+  });
+
+  it("keeps progress when a reload cannot be read", async () => {
+    const { release, result, state } = await startBlocked();
+    await scrape(null, { needsReload: true });
+    expect(await pageState()).toEqual(state);
+    release();
+    await result;
+  });
+
+  it("keeps progress after a hash change", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const release = blockUpload();
+    const result = upload();
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    const state = await pageState();
+    await tabUpdated({ url: `${PAGE}#profileId-1` });
+    expect(await pageState()).toMatchObject({ status: "uploading", importId: state.importId });
+    await vi.runAllTimersAsync();
+    expect(browser.scripting.executeScript).not.toHaveBeenCalled();
+    release();
+    await result;
+  });
+
+  it("shows a different model as ready, and progress again on coming back", async () => {
+    const release = blockUpload();
+    settings.multiModelMode = "collection";
+    const realSetTimeout = setTimeout;
+    vi.stubGlobal("setTimeout", (fn) => realSetTimeout(fn, 0));
+    const result = upload(model({ files: [file(10), file(11)] }));
+    await uploadsStarted(1);
+
+    await tabUpdated({ url: OTHER_PAGE });
+    await scrape(other(), {}, OTHER_PAGE);
+    const releaseSecond = blockUpload();
+    release();
+    await uploadsStarted(2);
+    expect(await pageState()).toEqual({ status: "ready", modelData: other() });
+
+    await tabUpdated({ url: PAGE });
+    await scrape(model());
+    expect(await pageState()).toMatchObject({ status: "uploading", progress: "Uploading profile 2 of 2…" });
+    releaseSecond();
+    await result;
+  });
+
+  it("refuses the same model twice", async () => {
+    const { release, result } = await startBlocked();
+    expect(await upload()).toEqual({ success: false, error: "This model is already being imported." });
+    release();
+    await result;
+    expect(importedModels()).toHaveLength(1);
+  });
+
+  it("allows a different model", async () => {
+    const { release, result } = await startBlocked();
+    expect((await upload(other())).success).toBe(true);
+    release();
+    expect((await result).success).toBe(true);
+    expect(importedModels().map((m) => m.name)).toEqual(["Other", "Benchy"]);
+  });
+
+  it("does not replace a newer import's progress", async () => {
+    const first = await startBlocked();
+    const second = await startBlocked(other());
+    expect(second.state.importId).not.toBe(first.state.importId);
+    first.release();
+    await first.result;
+    expect(await pageState()).toEqual(second.state);
+    second.release();
+    await second.result;
+    expect((await pageState()).status).toBe("done");
+  });
+
+  it("shows the final result after navigation", async () => {
+    const { release, result } = await startBlocked();
+    await tabUpdated({ url: "https://example.com/" });
+    expect(await pageState()).toEqual({ status: "idle" });
+    release();
+    await result;
+    expect((await pageState()).status).toBe("done");
+  });
+
+  it("succeeds when the tab was closed", async () => {
+    const { release, result } = await startBlocked();
+    browser.action.setBadgeText.mockRejectedValue(new Error("No tab with id: 1"));
+    release();
+    expect((await result).success).toBe(true);
+  });
+
+  it("leaves no record when progress is saved late", async () => {
+    const session = browser.storage.session;
+    const realSet = session.set.getMockImplementation();
+    session.set.mockImplementation(async (values) => {
+      if (Object.values(values)[0].progress) await new Promise((r) => setTimeout(r, 5));
+      return realSet(values);
+    });
+    await upload();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await importKeys()).toEqual([]);
+    expect((await pageState()).status).toBe("done");
+  });
+
+  it("imports a model without a source URL", async () => {
+    const { release, result } = await startBlocked(model({ sourceUrl: null }));
+    expect((await upload(model({ sourceUrl: null, title: "Another" }))).success).toBe(true);
+    release();
+    expect((await result).success).toBe(true);
+  });
+
+  it("reports an interrupted import after a restart", async () => {
+    await startBlocked();
+    await loadWorker();
+    expect(await pageState()).toEqual({ status: "error", error: INTERRUPTED });
+    expect(await importKeys()).toEqual([]);
+  });
+
+  it("reports an interrupted import on coming back to its page", async () => {
+    await startBlocked();
+    await tabUpdated({ url: "https://example.com/" });
+    await loadWorker();
+    expect(await pageState()).toEqual({ status: "idle" });
+    await scrape(model());
+    expect(await pageState()).toEqual({ status: "error", error: INTERRUPTED });
+    expect(await importKeys()).toEqual([]);
+  });
+
+  it("can start again after an interruption", async () => {
+    await startBlocked();
+    await loadWorker();
+    expect((await upload()).success).toBe(true);
+  });
+});
+
 describe("tab navigation", () => {
   const MODEL_URL = "https://makerworld.com/en/models/456-other";
 

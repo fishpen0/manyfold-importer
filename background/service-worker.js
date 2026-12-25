@@ -1,5 +1,6 @@
 import { runImport } from "./importer.js";
-import { designIdOf, findImport, getImport, removeImport, saveImport } from "./active-imports.js";
+import { designIdOf, findImport, getImport, listImports, removeImport, saveImport } from "./active-imports.js";
+import { closePage, ensurePage, pageExists, sendJob, usesOffscreen } from "./offscreen-page.js";
 
 const INTERRUPTED = "Import was interrupted. Check Manyfold before retrying.";
 
@@ -17,6 +18,12 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return serialize(() => handleScrapeResult(message, tabId, sender.tab?.url));
     case "RESCAN_TAB":
       return handleRescanTab(tabId);
+    case "IMPORT_PROGRESS":
+      if (sender.tab) return; // Only the offscreen page reports on imports
+      return serialize(() => recordProgress(message.importId, message.progress));
+    case "IMPORT_FINISHED":
+      if (sender.tab) return;
+      return serialize(() => finishImport(message.importId, message.state));
     default:
       console.warn("[Manyfold] Unknown message type:", message.type);
   }
@@ -99,12 +106,24 @@ async function handleRescanTab(tabId) {
   }
 }
 
-// Imports running in this background script. Empty after a restart, which is how
-// a record left in storage is recognised as interrupted.
+// Firefox only: imports running in this background script. Empty after a restart,
+// which is how a record left in storage is recognised as interrupted.
 const running = new Set();
 
-async function isRunning({ importId }) {
-  return running.has(importId);
+async function isRunning({ importId, interrupted }) {
+  if (interrupted) return false;
+  return usesOffscreen() ? pageExists() : running.has(importId);
+}
+
+// If the tab has moved on, keep the record so the user hears about it on return.
+async function markInterrupted(record) {
+  const { importId, tabId } = record;
+  if ((await getTabState(tabId))?.importId === importId) {
+    await removeImport(importId);
+    await setErrorState(tabId, INTERRUPTED);
+  } else {
+    await saveImport({ ...record, interrupted: true });
+  }
 }
 
 async function handleStartUpload(modelData, tabId) {
@@ -113,8 +132,9 @@ async function handleStartUpload(modelData, tabId) {
     return { success: false, error: "Manyfold is not configured. Open extension options." };
   }
 
-  const { importId, error } = await serialize(() => beginImport(modelData, tabId));
+  const { importId, error } = await serialize(() => beginImport(modelData, settings, tabId));
   if (error) return { success: false, error };
+  if (usesOffscreen()) return { accepted: true };
 
   const state = await runImport({
     modelData,
@@ -129,7 +149,18 @@ async function handleStartUpload(modelData, tabId) {
   return toReply(state);
 }
 
-async function beginImport(modelData, tabId) {
+async function beginImport(modelData, settings, tabId) {
+  if (usesOffscreen()) {
+    try {
+      // A new page means any recorded import died with the previous one
+      if (await ensurePage()) {
+        for (const record of await listImports()) await markInterrupted(record);
+      }
+    } catch (e) {
+      return { error: `Could not start the import: ${e.message}` };
+    }
+  }
+
   const designId = designIdOf(modelData.sourceUrl);
   const existing = await findImport(tabId, designId);
   if (existing) {
@@ -140,8 +171,19 @@ async function beginImport(modelData, tabId) {
   const record = { importId: crypto.randomUUID(), tabId, designId, modelData, progress: "Starting…" };
   await saveImport(record);
   await showState(tabId, uploadingState(record));
-  running.add(record.importId);
-  return { importId: record.importId };
+
+  if (!usesOffscreen()) {
+    running.add(record.importId);
+    return { importId: record.importId };
+  }
+  try {
+    await sendJob({ importId: record.importId, tabId, modelData, settings });
+    return { importId: record.importId };
+  } catch (e) {
+    const error = `Could not start the import: ${e.message}`;
+    await finishImport(record.importId, { status: "error", error });
+    return { error };
+  }
 }
 
 async function recordProgress(importId, progress) {
@@ -158,10 +200,14 @@ async function recordProgress(importId, progress) {
 async function finishImport(importId, state) {
   running.delete(importId);
   const record = await getImport(importId);
-  if (!record) return;
-  await removeImport(importId);
+  if (record) {
+    await removeImport(importId);
+    await showResult(record, state);
+  }
+  if (usesOffscreen() && (await listImports()).every((r) => r.interrupted)) await closePage();
+}
 
-  const { tabId, modelData } = record;
+async function showResult({ importId, tabId, modelData }, state) {
   const current = await getTabState(tabId);
   if (current?.status === "uploading" && current.importId !== importId) {
     console.log("[Manyfold] Import finished in the background:", modelData.title, state.status);

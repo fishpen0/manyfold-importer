@@ -214,7 +214,6 @@ describe("popup: actions", () => {
     status: "duplicate",
     existingUrl: "https://m.example.com/models/1",
     modelData: model({ files: [file("A")] }),
-    downloadedFiles: [],
   };
 
   it("Import Anyway skips the duplicate check", async () => {
@@ -252,5 +251,34 @@ describe("popup: actions", () => {
     $("uploadAnywayBtn").click();
     await vi.waitFor(() => expect(sent("START_UPLOAD")).toHaveLength(2));
     expect(sent("START_UPLOAD")[1].modelData).toMatchObject({ _skipDuplicateCheck: true, title: "Benchy" });
+  });
+
+  it.each([
+    ["an upload", { status: "ready", modelData: model() }, "uploadBtn"],
+    ["Import Anyway", duplicate, "uploadAnywayBtn"],
+  ])("follows %s that was accepted through state updates", async (_, state, button) => {
+    await openPopup(state, { uploadResult: { accepted: true } });
+    $(button).click();
+    await vi.waitFor(() => expect(sent("START_UPLOAD")).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(visibleView()).toBe("uploading");
+    pushState({ status: "done", modelUrl: "https://m.example.com/models" });
+    expect(visibleView()).toBe("done");
+  });
+
+  it("does not go back to progress when the result beats the reply", async () => {
+    await openPopup(
+      { status: "ready", modelData: model() },
+      {
+        uploadResult: () => {
+          pushState({ status: "error", error: "Boom" });
+          return { accepted: true };
+        },
+      }
+    );
+    $("uploadBtn").click();
+    await expectView("error");
+    await new Promise((r) => setTimeout(r, 0));
+    expect($("errorMessage").textContent).toBe("Boom");
   });
 });

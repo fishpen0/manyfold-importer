@@ -7,6 +7,7 @@
 **One-click 3D model imports from [MakerWorld](https://makerworld.com) straight into your self-hosted [Manyfold](https://manyfold.app) library.**
 
 [![Firefox](https://img.shields.io/badge/Firefox-128%2B-FF7139?logo=firefoxbrowser&logoColor=white)](https://www.mozilla.org/firefox/)
+[![Chrome](https://img.shields.io/badge/Chrome-148%2B-4285F4?logo=googlechrome&logoColor=white)](https://www.google.com/chrome/)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-blue)](https://extensionworkshop.com/documentation/develop/manifest-v3-migration-guide/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -33,20 +34,26 @@ leaving the page. Inspired by companion extensions like NZB Donkey and Torrent C
 
 ## Requirements
 
-- **Firefox 128+** (Manifest V3 / ESR baseline).
+- **Firefox 128+** (Manifest V3 / ESR baseline) or **Chrome 148+**.
 - A reachable, self-hosted **Manyfold** instance (API v0).
 
 ## Installation
 
-> Not yet on addons.mozilla.org. Install as a temporary or unsigned add-on for now.
+> Not yet on addons.mozilla.org or the Chrome Web Store. Install from source for now.
 
-### Temporary install (for testing)
+### Firefox (temporary install)
 
 1. Clone this repo.
 2. Open `about:debugging#/runtime/this-firefox` in Firefox.
 3. Click **Load Temporary Add-on…** and select `manifest.json` from the repo.
 
 The extension stays loaded until you restart Firefox.
+
+### Chrome (unpacked install)
+
+1. Clone this repo.
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Click **Load unpacked** and select the repo folder.
 
 ## Setup
 
@@ -79,7 +86,9 @@ A content script reads the model data from the page, fetches presigned file URLs
 using your MakerWorld session, and hands off to a background service worker. The
 worker authenticates to Manyfold via OAuth client-credentials, streams each file
 (and the cover image) using the [TUS](https://tus.io) resumable-upload protocol,
-then links them in a single `POST /models` request.
+then links them in a single `POST /models` request. Chrome stops background
+workers during long uploads, so there the worker hands the import to a hidden
+offscreen page.
 
 ```
 MakerWorld page ──scrape──▶ background worker ──OAuth + TUS upload──▶ Manyfold
@@ -96,9 +105,21 @@ npm test          # run the Vitest suite once
 npm run test:watch
 ```
 
-To iterate: make changes, then **Reload** the extension from
-`about:debugging` → *This Firefox*, and watch for `[Manyfold]` log lines in the
-page console (scraper) or the background **Inspect** console (worker).
+To try the extension in a real browser:
+
+```bash
+npm run dev:firefox
+npm run dev:chrome
+```
+
+Each opens a separate browser profile with the extension loaded, and reloads it when
+you change the code. Sign in to MakerWorld and enter your Manyfold settings once;
+the profile is kept for next time. The first run downloads
+[web-ext](https://github.com/mozilla/web-ext).
+
+Watch for `[Manyfold]` log lines in the page console (scraper) or the background
+console (worker). In Chrome, imports log to the `offscreen.html` view, listed on the
+extension's card on `chrome://extensions` while an import runs.
 
 ## Contributing
 

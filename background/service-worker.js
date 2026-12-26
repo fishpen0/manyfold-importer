@@ -1,6 +1,8 @@
-import { ManyfoldAPI } from "./manyfold-api.js";
-import { downloadFile } from "./file-downloader.js";
-import { manyfoldUrl, shouldUseCollection } from "./utils.js";
+import { runImport } from "./importer.js";
+import { designIdOf, findImport, getImport, listImports, removeImport, saveImport } from "./active-imports.js";
+import { closePage, ensurePage, pageExists, sendJob, usesOffscreen } from "./offscreen-page.js";
+
+const INTERRUPTED = "Import was interrupted. Check Manyfold before retrying.";
 
 // Message router — all cross-component communication goes through here
 browser.runtime.onMessage.addListener((message, sender) => {
@@ -9,17 +11,32 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   switch (message.type) {
     case "GET_PAGE_STATE":
-      return handleGetPageState(tabId);
+      return serialize(() => handleGetPageState(tabId));
     case "START_UPLOAD":
       return handleStartUpload(message.modelData, tabId);
     case "SCRAPE_RESULT":
-      return handleScrapeResult(message.modelData, tabId, message.error, message.needsReload);
+      return serialize(() => handleScrapeResult(message, tabId, sender.tab?.url));
     case "RESCAN_TAB":
       return handleRescanTab(tabId);
+    case "IMPORT_PROGRESS":
+      if (sender.tab) return; // Only the offscreen page reports on imports
+      return serialize(() => recordProgress(message.importId, message.progress));
+    case "IMPORT_FINISHED":
+      if (sender.tab) return;
+      return serialize(() => finishImport(message.importId, message.state));
     default:
       console.warn("[Manyfold] Unknown message type:", message.type);
   }
 });
+
+// Everything that changes tab or import state runs here, one at a time, so a slow
+// write can't land after a later one. Never hold it for the length of an import.
+let queue = Promise.resolve();
+function serialize(fn) {
+  const result = queue.then(fn);
+  queue = result.catch(() => {});
+  return result;
+}
 
 // In-memory cache for the current service worker lifetime.
 // Backed by storage.session so state survives worker restarts (Firefox 115+, Chrome 102+).
@@ -38,7 +55,7 @@ async function getTabState(tabId) {
 
 async function setTabState(tabId, state) {
   tabState.set(tabId, state);
-  await browser.storage.session.set({ [`tabState_${tabId}`]: stripBlobs(state) });
+  await browser.storage.session.set({ [`tabState_${tabId}`]: state });
 }
 
 async function clearTabState(tabId) {
@@ -46,40 +63,36 @@ async function clearTabState(tabId) {
   await browser.storage.session.remove(`tabState_${tabId}`);
 }
 
-function stripBlobs(state) {
-  if (!state.downloadedFiles) return state;
-  return {
-    ...state,
-    downloadedFiles: state.downloadedFiles.map(({ blob, ...rest }) => rest),
-  };
-}
-
 async function handleGetPageState(tabId) {
-  return (await getTabState(tabId)) ?? { status: "idle" };
+  const state = await getTabState(tabId);
+  if (state?.status === "uploading") {
+    const record = await getImport(state.importId);
+    if (!record || !(await isRunning(record))) {
+      if (record) await removeImport(record.importId);
+      await setErrorState(tabId, INTERRUPTED);
+      return getTabState(tabId);
+    }
+  }
+  return state ?? { status: "idle" };
 }
 
-async function handleScrapeResult(modelData, tabId, error, needsReload = false) {
-  if (!modelData) {
-    if (needsReload) {
-      const state = { status: "needs_reload" };
-      await setTabState(tabId, state);
-      notifyPopup(tabId, state);
-      await browser.action.setBadgeText({ text: "↺", tabId });
-      await browser.action.setBadgeBackgroundColor({ color: "#f59e0b", tabId });
-    } else {
-      const state = { status: "error", error: error ?? "Scraper returned no data." };
-      await setTabState(tabId, state);
-      notifyPopup(tabId, state);
-      await browser.action.setBadgeText({ text: "!", tabId });
-      await browser.action.setBadgeBackgroundColor({ color: "#ef4444", tabId });
-    }
-    return;
+async function handleScrapeResult({ modelData, error, needsReload }, tabId, pageUrl) {
+  const record = await findImport(tabId, designIdOf(modelData?.sourceUrl ?? pageUrl));
+  if (record) {
+    if (await isRunning(record)) return showImport(record);
+    await removeImport(record.importId);
+    return setErrorState(tabId, INTERRUPTED);
   }
-  const state = { status: "ready", modelData };
-  await setTabState(tabId, state);
-  notifyPopup(tabId, state);
-  await browser.action.setBadgeText({ text: "↑", tabId });
-  await browser.action.setBadgeBackgroundColor({ color: "#22c55e", tabId });
+
+  if (modelData) {
+    await showState(tabId, { status: "ready", modelData });
+    await setBadge(tabId, "↑", "#22c55e");
+  } else if (needsReload) {
+    await showState(tabId, { status: "needs_reload" });
+    await setBadge(tabId, "↺", "#f59e0b");
+  } else {
+    await setErrorState(tabId, error ?? "Scraper returned no data.");
+  }
 }
 
 async function handleRescanTab(tabId) {
@@ -89,69 +102,28 @@ async function handleRescanTab(tabId) {
       files: ["content-scripts/base-scraper.js", "content-scripts/makerworld.js"],
     });
   } catch (e) {
-    setErrorState(tabId, `Could not scan page: ${e.message}`);
+    await serialize(() => setErrorState(tabId, `Could not scan page: ${e.message}`));
   }
 }
 
-// Fetches a presigned download URL from a single MakerWorld instance endpoint.
-// Returns { name, url } on success, or null on 404 (so the caller can try the
-// other endpoint). Throws with `hard: true` for errors that should abort the
-// whole upload (rate-limit, CAPTCHA).
-async function fetchInstanceUrl(instanceId, endpoint, fileName) {
-  let res;
-  try {
-    res = await fetch(
-      `https://makerworld.com/api/v1/design-service/instance/${instanceId}/${endpoint}`,
-      { credentials: "include", headers: { Accept: "application/json" } }
-    );
-  } catch (e) {
-    throw Object.assign(new Error(`Network error fetching download URL: ${e.message}`), { hard: false });
-  }
-  if (res.status === 429) {
-    throw Object.assign(
-      new Error("MakerWorld rate-limited the request. Wait a moment and retry."),
-      { hard: true }
-    );
-  }
-  if (res.status === 418) {
-    throw Object.assign(
-      new Error("MakerWorld is showing a CAPTCHA. Go to the MakerWorld tab, complete it, then retry."),
-      { hard: true }
-    );
-  }
-  // 404 means this format isn't available for the instance — let the caller fall back.
-  if (res.status === 404) return null;
-  if (!res.ok) {
-    throw Object.assign(
-      new Error(`Could not get download URL for "${fileName}" (HTTP ${res.status}). Make sure you are logged in to MakerWorld.`),
-      { hard: false }
-    );
-  }
-  const { name, url } = await res.json();
-  return url ? { name, url } : null;
+// Firefox only: imports running in this background script. Empty after a restart,
+// which is how a record left in storage is recognised as interrupted.
+const running = new Set();
+
+async function isRunning({ importId, interrupted }) {
+  if (interrupted) return false;
+  return usesOffscreen() ? pageExists() : running.has(importId);
 }
 
-// Resolves a single file's presigned download URL from MakerWorld.
-// The per-instance download is a print profile that MakerWorld may only serve in
-// one format: a model whose source files are STL can still only be downloadable as
-// a sliced 3MF (and vice-versa). We try the format the scraper guessed first, then
-// fall back to the other so a wrong guess doesn't 404 the whole import.
-// Attaches `hard: true` to errors that should abort the entire upload (rate-limit, CAPTCHA).
-async function resolveDownloadUrl(file) {
-  if (file.downloadUrl) return { ...file };
-  const endpoints = file.fileExt === "3mf" ? ["f3mf", "stl"] : ["stl", "f3mf"];
-
-  for (const endpoint of endpoints) {
-    const result = await fetchInstanceUrl(file.instanceId, endpoint, file.name);
-    if (result) {
-      return { ...file, name: result.name || file.name, downloadUrl: result.url };
-    }
+// If the tab has moved on, keep the record so the user hears about it on return.
+async function markInterrupted(record) {
+  const { importId, tabId } = record;
+  if ((await getTabState(tabId))?.importId === importId) {
+    await removeImport(importId);
+    await setErrorState(tabId, INTERRUPTED);
+  } else {
+    await saveImport({ ...record, interrupted: true });
   }
-
-  throw Object.assign(
-    new Error(`No downloadable file found for "${file.name}". Make sure you are logged in to MakerWorld.`),
-    { hard: false }
-  );
 }
 
 async function handleStartUpload(modelData, tabId) {
@@ -160,231 +132,130 @@ async function handleStartUpload(modelData, tabId) {
     return { success: false, error: "Manyfold is not configured. Open extension options." };
   }
 
-  await setTabState(tabId, { status: "uploading", progress: "Authenticating…", modelData });
-  notifyPopup(tabId, { status: "uploading", progress: "Authenticating…" });
+  const { importId, error } = await serialize(() => beginImport(modelData, settings, tabId));
+  if (error) return { success: false, error };
+  if (usesOffscreen()) return { accepted: true };
 
-  const api = new ManyfoldAPI(settings.manyfoldUrl, settings.oauthClientId, settings.oauthClientSecret);
-
-  try {
-    await api.authenticate();
-  } catch (e) {
-    return setErrorState(tabId, `Authentication failed: ${e.message}`);
-  }
-
-  const useCollection = shouldUseCollection(modelData.files.length, settings);
-
-  if (useCollection) {
-    return performCollectionUpload(api, modelData, settings, tabId);
-  }
-
-  // --- Single-model mode ---
-  notifyPopup(tabId, { status: "uploading", progress: "Resolving download URLs…" });
-
-  const resolvedFiles = [];
-  for (const file of modelData.files) {
-    try {
-      resolvedFiles.push(await resolveDownloadUrl(file));
-    } catch (e) {
-      return setErrorState(tabId, e.message);
-    }
-  }
-
-  notifyPopup(tabId, { status: "uploading", progress: "Downloading files…" });
-
-  const downloadedFiles = [];
-  for (const file of resolvedFiles) {
-    try {
-      const blob = await downloadFile(file.downloadUrl, file.name);
-      downloadedFiles.push({ ...file, blob });
-    } catch (e) {
-      console.warn(`[Manyfold] Failed to download ${file.name}:`, e.message);
-    }
-  }
-
-  if (downloadedFiles.length === 0) {
-    return setErrorState(tabId, "No files could be downloaded.");
-  }
-
-  notifyPopup(tabId, { status: "uploading", progress: "Creating model…" });
-
-  // Best-effort duplicate check by title (skipped when user explicitly chooses "Import Anyway")
-  if (!modelData._skipDuplicateCheck) {
-    try {
-      const existing = await api.findModelByTitle(modelData.title);
-      if (existing) {
-        const state = {
-          status: "duplicate",
-          existingUrl: manyfoldUrl(existing["@id"], settings.manyfoldUrl),
-          modelData,
-          downloadedFiles,
-        };
-        await setTabState(tabId, state);
-        notifyPopup(tabId, state);
-        return state;
-      }
-    } catch (e) {
-      console.warn("[Manyfold] Duplicate check failed:", e.message);
-    }
-  }
-
-  return performUpload(api, modelData, downloadedFiles, settings, tabId);
-}
-
-async function performCollectionUpload(api, modelData, settings, tabId) {
-  notifyPopup(tabId, { status: "uploading", progress: "Creating collection…" });
-
-  let collectionId;
-  try {
-    const existing = await api.findCollectionByName(modelData.title);
-    if (existing) {
-      collectionId = existing["@id"];
-    } else {
-      collectionId = await api.createCollection({
-        name: modelData.title,
-        caption: modelData.creator?.name ? `by ${modelData.creator.name}` : null,
-        description: [
-          modelData.description,
-          modelData.sourceUrl ? `Source: ${modelData.sourceUrl}` : null,
-        ].filter(Boolean).join("\n\n"),
-        parentId: settings.defaultCollectionId || null,
-      });
-    }
-  } catch (e) {
-    return setErrorState(tabId, `Could not create collection: ${e.message}`);
-  }
-
-  const files = modelData.files;
-  let imported = 0;
-  let failed = 0;
-
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    notifyPopup(tabId, {
-      status: "uploading",
-      progress: `Uploading profile ${i + 1} of ${files.length}…`,
-    });
-
-    try {
-      let resolvedFile;
-      try {
-        resolvedFile = await resolveDownloadUrl(file);
-      } catch (e) {
-        if (e.hard) return setErrorState(tabId, e.message);
-        throw e;
-      }
-
-      const modelBlob = await downloadFile(resolvedFile.downloadUrl, resolvedFile.name);
-      const allFiles = [{ ...resolvedFile, blob: modelBlob }];
-
-      const coverUrl = file.instanceCoverUrl;
-      if (coverUrl) {
-        try {
-          const imgBlob = await downloadFile(coverUrl, "cover.jpg");
-          allFiles.push({ name: "cover.jpg", blob: imgBlob });
-        } catch (e) {
-          console.warn("[Manyfold] Cover download failed:", e.message);
-        }
-      }
-
-      const modelName = file.name; // profile title (inst.title), not the 3MF filename
-
-      const descParts = [file.instanceDescription];
-      if (file.contributor?.name) descParts.push(`Profile by ${file.contributor.name}`);
-
-      await api.importModel(
-        {
-          title: modelName,
-          description: descParts.filter(Boolean).join("\n\n"),
-          sourceUrl: modelData.sourceUrl,
-          license: modelData.license,
-          tags: modelData.tags,
-          collectionId,
-        },
-        allFiles
+  const state = await runImport({
+    modelData,
+    settings,
+    onProgress: (progress) => {
+      serialize(() => recordProgress(importId, progress)).catch((e) =>
+        console.warn("[Manyfold] Could not save progress:", e.message)
       );
-
-      imported++;
-    } catch (e) {
-      console.warn(`[Manyfold] Failed to import profile "${file.name}":`, e.message);
-      failed++;
-    }
-
-    if (i < files.length - 1) {
-      await new Promise((r) => setTimeout(r, 1000));
-    }
-  }
-
-  if (imported === 0) {
-    return setErrorState(tabId, "No profiles could be imported into the collection.");
-  }
-
-  const collectionUrl = manyfoldUrl(collectionId, settings.manyfoldUrl);
-  const state =
-    failed > 0
-      ? { status: "partial", imported, total: files.length, failed, collectionUrl }
-      : { status: "done", modelUrl: collectionUrl };
-
-  await setTabState(tabId, state);
-  notifyPopup(tabId, state);
-
-  await browser.action.setBadgeText({ text: failed > 0 ? "~" : "✓", tabId });
-  await browser.action.setBadgeBackgroundColor({
-    color: failed > 0 ? "#f59e0b" : "#22c55e",
-    tabId,
+    },
   });
-
-  return { success: true, ...state };
+  await serialize(() => finishImport(importId, state));
+  return toReply(state);
 }
 
-async function performUpload(api, modelData, downloadedFiles, settings, tabId) {
-  // Collect all files including cover image before TUS-uploading
-  const allFiles = [...downloadedFiles];
-  if (modelData.coverImageUrl) {
+async function beginImport(modelData, settings, tabId) {
+  if (usesOffscreen()) {
     try {
-      const imgBlob = await downloadFile(modelData.coverImageUrl, "cover.jpg");
-      allFiles.push({ name: "cover.jpg", blob: imgBlob });
+      // A new page means any recorded import died with the previous one
+      if (await ensurePage()) {
+        for (const record of await listImports()) await markInterrupted(record);
+      }
     } catch (e) {
-      console.warn("[Manyfold] Cover image download failed:", e.message);
+      return { error: `Could not start the import: ${e.message}` };
     }
   }
 
-  notifyPopup(tabId, { status: "uploading", progress: `Uploading ${allFiles.length} file(s)…` });
-
-  try {
-    await api.importModel(
-      {
-        title: modelData.title,
-        description: modelData.description,
-        sourceUrl: modelData.sourceUrl,
-        license: modelData.license,
-        tags: modelData.tags,
-        collectionId: settings.defaultCollectionId || null,
-      },
-      allFiles
-    );
-  } catch (e) {
-    return setErrorState(tabId, `Import failed: ${e.message}`);
+  const designId = designIdOf(modelData.sourceUrl);
+  const existing = await findImport(tabId, designId);
+  if (existing) {
+    if (await isRunning(existing)) return { error: "This model is already being imported." };
+    await removeImport(existing.importId);
   }
 
-  // POST /models returns 202 Accepted with no body — link to models list
-  const modelUrl = `${settings.manyfoldUrl}/models`;
-  const state = { status: "done", modelUrl };
+  const record = { importId: crypto.randomUUID(), tabId, designId, modelData, progress: "Starting…" };
+  await saveImport(record);
+  await showState(tabId, uploadingState(record));
+
+  if (!usesOffscreen()) {
+    running.add(record.importId);
+    return { importId: record.importId };
+  }
+  try {
+    await sendJob({ importId: record.importId, tabId, modelData, settings });
+    return { importId: record.importId };
+  } catch (e) {
+    const error = `Could not start the import: ${e.message}`;
+    await finishImport(record.importId, { status: "error", error });
+    return { error };
+  }
+}
+
+async function recordProgress(importId, progress) {
+  const record = await getImport(importId);
+  if (!record) return;
+  const updated = { ...record, progress };
+  await saveImport(updated);
+  // The tab may have moved on to another page or import since
+  if ((await getTabState(record.tabId))?.importId === importId) {
+    await showState(record.tabId, uploadingState(updated));
+  }
+}
+
+async function finishImport(importId, state) {
+  running.delete(importId);
+  const record = await getImport(importId);
+  if (record) {
+    await removeImport(importId);
+    await showResult(record, state);
+  }
+  if (usesOffscreen() && (await listImports()).every((r) => r.interrupted)) await closePage();
+}
+
+async function showResult({ importId, tabId, modelData }, state) {
+  const current = await getTabState(tabId);
+  if (current?.status === "uploading" && current.importId !== importId) {
+    console.log("[Manyfold] Import finished in the background:", modelData.title, state.status);
+    return;
+  }
+  await showState(tabId, state);
+  const badge = RESULT_BADGES[state.status];
+  if (badge) await setBadge(tabId, badge.text, badge.color);
+}
+
+const RESULT_BADGES = {
+  done: { text: "✓", color: "#22c55e" },
+  partial: { text: "~", color: "#f59e0b" },
+  error: { text: "!", color: "#ef4444" },
+};
+
+function uploadingState({ importId, progress, modelData }) {
+  return { status: "uploading", importId, progress, modelData };
+}
+
+async function showImport(record) {
+  await showState(record.tabId, uploadingState(record));
+  await setBadge(record.tabId, "↑", "#22c55e");
+}
+
+async function showState(tabId, state) {
   await setTabState(tabId, state);
   notifyPopup(tabId, state);
+}
 
-  await browser.action.setBadgeText({ text: "✓", tabId });
-  await browser.action.setBadgeBackgroundColor({ color: "#22c55e", tabId });
+async function setBadge(tabId, text, color) {
+  try {
+    await browser.action.setBadgeText({ text, tabId });
+    if (color) await browser.action.setBadgeBackgroundColor({ color, tabId });
+  } catch (e) {
+    console.warn("[Manyfold] Could not set badge:", e.message); // The tab may be closed
+  }
+}
 
+function toReply(state) {
+  if (state.status === "error") return { success: false, error: state.error };
+  if (state.status === "duplicate") return state;
   return { success: true, ...state };
 }
 
 async function setErrorState(tabId, error) {
-  const state = { status: "error", error };
-  await setTabState(tabId, state);
-  notifyPopup(tabId, state);
-  browser.action.setBadgeText({ text: "!", tabId });
-  browser.action.setBadgeBackgroundColor({ color: "#ef4444", tabId });
-  return { success: false, error };
+  await showState(tabId, { status: "error", error });
+  await setBadge(tabId, "!", "#ef4444");
 }
 
 function notifyPopup(tabId, state) {
@@ -413,10 +284,21 @@ const pendingSpaCheck = new Map();
 // We schedule a re-injection after 500ms and cancel it if a real page load starts first.
 browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.url) {
-    await clearTabState(tabId);
-    browser.action.setBadgeText({ text: "", tabId });
+    const stillImporting = await serialize(async () => {
+      const record = await findImport(tabId, designIdOf(changeInfo.url));
+      if (record && (await isRunning(record))) {
+        await showImport(record);
+        return true;
+      }
+      await clearTabState(tabId);
+      await setBadge(tabId, "");
+      return false;
+    });
 
-    if (/https:\/\/makerworld\.com\/.*\/models\/\d+/.test(changeInfo.url)) {
+    if (stillImporting) {
+      clearTimeout(pendingSpaCheck.get(tabId));
+      pendingSpaCheck.delete(tabId);
+    } else if (designIdOf(changeInfo.url)) {
       const existing = pendingSpaCheck.get(tabId);
       if (existing) clearTimeout(existing);
 

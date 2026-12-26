@@ -105,10 +105,21 @@ npm test          # run the Vitest suite once
 npm run test:watch
 ```
 
-To iterate: make changes, then **Reload** the extension from
-`about:debugging` → *This Firefox*, or from its card on `chrome://extensions`, and watch for `[Manyfold]` log lines in the
-page console (scraper) or the background **Inspect** console (worker). In Chrome, imports log to the
-`offscreen.html` view, listed on the card while an import runs.
+To try the extension in a real browser:
+
+```bash
+npm run dev:firefox
+npm run dev:chrome
+```
+
+Each opens a separate browser profile with the extension loaded, and reloads it when
+you change the code. Sign in to MakerWorld and enter your Manyfold settings once;
+the profile is kept for next time. The first run downloads
+[web-ext](https://github.com/mozilla/web-ext).
+
+Watch for `[Manyfold]` log lines in the page console (scraper) or the background
+console (worker). In Chrome, imports log to the `offscreen.html` view, listed on the
+extension's card on `chrome://extensions` while an import runs.
 
 ## Contributing
 

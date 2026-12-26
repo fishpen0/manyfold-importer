@@ -219,9 +219,11 @@ a new view, follow this pattern or it'll render blank.
 `test/service-worker.test.js` covers the Firefox path and
 `test/service-worker.chrome.test.js` the Chrome one. The manual loop is:
 
-1. Make changes.
-2. In Firefox: `about:debugging` → **This Firefox** → **Reload** on the extension.
-   In Chrome: `chrome://extensions` → **Reload** on the extension's card.
+1. Run `npm run dev:firefox` or `npm run dev:chrome`. `scripts/dev.js` opens a kept,
+   separate profile through web-ext and reloads the extension when code changes.
+   Cloudflare can block MakerWorld in browsers driven by automation (Marionette, CDP), so
+   a person has to do the logged-in checks in these windows.
+2. Make changes. A reload interrupts a running import.
 3. Navigate to a Makerworld model page (e.g. `makerworld.com/en/models/1888017-...`).
 4. Open browser console (F12) to see `[Manyfold]` log lines from the scraper.
 5. Click the toolbar icon. Watch the popup state.

@@ -2,6 +2,20 @@
 // test so call history and per-test overrides never leak between tests.
 import { beforeEach, vi } from "vitest";
 
+// Works like the real area, so state can outlive a reloaded background script.
+function createSessionStorage() {
+  const items = new Map();
+  return {
+    get: vi.fn(async (key = null) =>
+      structuredClone(Object.fromEntries(key === null ? items : [...items].filter(([k]) => k === key)))
+    ),
+    set: vi.fn(async (values) => {
+      for (const [k, v] of Object.entries(values)) items.set(k, structuredClone(v));
+    }),
+    remove: vi.fn(async (key) => void items.delete(key)),
+  };
+}
+
 function createBrowser() {
   return {
     runtime: {
@@ -10,11 +24,7 @@ function createBrowser() {
       onMessage: { addListener: vi.fn() },
     },
     storage: {
-      session: {
-        get: vi.fn().mockResolvedValue({}),
-        set: vi.fn().mockResolvedValue(undefined),
-        remove: vi.fn().mockResolvedValue(undefined),
-      },
+      session: createSessionStorage(),
       sync: {
         // Like the real API: unset keys resolve to the defaults passed in.
         get: vi.fn(async (defaults) => ({ ...defaults })),

@@ -9,6 +9,7 @@ export default defineConfig({
       include: [
         "background/**/*.js",
         "content-scripts/**/*.js",
+        "offscreen/**/*.js",
         "options/**/*.js",
         "popup/**/*.js",
       ],

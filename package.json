@@ -4,7 +4,9 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "dev:firefox": "node scripts/dev.js firefox",
+    "dev:chrome": "node scripts/dev.js chrome"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^5.0.0",

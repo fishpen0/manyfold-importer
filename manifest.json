@@ -8,7 +8,8 @@
     "storage",
     "cookies",
     "activeTab",
-    "scripting"
+    "scripting",
+    "offscreen"
   ],
 
   "host_permissions": [
@@ -19,6 +20,7 @@
 
   "background": {
     "scripts": ["background/service-worker.js"],
+    "service_worker": "background/service-worker.js",
     "type": "module"
   },
 
@@ -52,6 +54,8 @@
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
+
+  "minimum_chrome_version": "148",
 
   "browser_specific_settings": {
     "gecko": {

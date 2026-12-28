@@ -1,7 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
 let currentModelData = null;
-let currentDownloadedFiles = null;
 
 // Show only the specified view
 function showView(name) {
@@ -189,7 +188,6 @@ async function applyState(state) {
 
     case "duplicate":
       currentModelData = state.modelData;
-      currentDownloadedFiles = state.downloadedFiles;
       $("existingModelLink").href = state.existingUrl;
       showView("duplicate");
       break;
@@ -244,11 +242,16 @@ async function startUpload() {
     tabId: tab?.id,
   });
 
-  // State updates come via the message listener; this handles the case
-  // where the popup re-opens after a completed upload
-  // (a duplicate is a prompt for the user, not a failure, so it has no success flag)
+  handleUploadResult(result);
+}
+
+// Chrome only confirms that the import was accepted; its progress and result
+// arrive as state updates. Firefox replies with the final result.
+function handleUploadResult(result) {
+  if (result?.accepted) return;
+  // A duplicate is a prompt for the user, not a failure, so it has no success flag
   if (result?.success || result?.status === "duplicate") applyState(result);
-  else if (result && !result.success) {
+  else if (result) {
     $("errorMessage").textContent = result.error ?? "Upload failed.";
     showView("error");
   }
@@ -265,11 +268,7 @@ async function forceUpload() {
     modelData: { ...currentModelData, _skipDuplicateCheck: true },
     tabId: tab?.id,
   });
-  if (result?.success) applyState(result);
-  else if (result && !result.success) {
-    $("errorMessage").textContent = result.error ?? "Upload failed.";
-    showView("error");
-  }
+  handleUploadResult(result);
 }
 
 init().catch((e) => {

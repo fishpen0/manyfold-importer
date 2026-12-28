@@ -4,7 +4,7 @@ Context for AI agents working on this repo.
 
 ## What this is
 
-A Firefox WebExtension (Manifest V3, requires Firefox 128+) that scrapes 3D model pages and uploads
+A Firefox and Chrome WebExtension (Manifest V3, requires Firefox 128+ or Chrome 148+) that scrapes 3D model pages and uploads
 the model + metadata to a user-configured Manyfold instance via its REST API.
 Modeled after NZB Donkey / Torrent Control — one click, no leaving the page.
 
@@ -16,12 +16,17 @@ Thingiverse, and Cults3D scrapers as drop-in modules.
 ```
 manifest.json                 # MV3 manifest, host permissions, content script matches
 background/
-  service-worker.js           # Message router; orchestrates the full upload flow
+  service-worker.js           # Message router; owns tab state and badges; starts imports
+  importer.js                 # The import itself; fetch only, no browser.*
+  active-imports.js           # Records of running imports in storage.session
+  offscreen-page.js           # Chrome only: opens, closes and messages the offscreen page
   manyfold-api.js             # OAuth client_credentials + REST client
   file-downloader.js          # fetch() with credentials: "include"
 content-scripts/
   base-scraper.js             # Shared helpers (window.ManyfoldScraper)
   makerworld.js               # Site-specific scraper, posts SCRAPE_RESULT
+offscreen/
+  offscreen.{html,js}         # Chrome only: runs importer.js and reports to the worker
 popup/
   popup.{html,css,js}         # Model preview + send button + result states
 options/
@@ -43,8 +48,35 @@ icons/                        # 16/32/48/128 PNG icons
    via `credentials: "include"` (uses Makerworld session cookies), TUS-uploads
    all files (including cover image) to `/upload`, then `POST /models` links
    them all in one request. Manyfold processes the import asynchronously (202).
-6. Background streams progress updates back to the popup via `STATE_UPDATE`
-   messages and persists final state in the per-tab map.
+   Firefox runs this in the background script, Chrome in the offscreen page.
+6. Background saves progress and the final state per tab, and streams both to the
+   popup via `STATE_UPDATE` messages.
+
+### One codebase, two browsers
+
+- `manifest.json` declares both `background.scripts` (Firefox) and
+  `background.service_worker` (Chrome); each browser ignores the other's key.
+- Chrome 148 is the minimum because it added `browser.*` and promise-returning
+  `onMessage` listeners. There is no polyfill.
+- Chrome stops a service worker when a fetch response takes over 30 seconds or an
+  event takes over 5 minutes, so imports run in an offscreen page. Its only
+  extension API is `runtime`. Detect it with `browser.offscreen`, not by browser name.
+- The offscreen `onMessage` listener must not be `async`: it would answer messages
+  meant for the worker.
+- `START_UPLOAD` resolves with the final result in Firefox. In Chrome it resolves
+  with `{ accepted: true }` and the result arrives as a `STATE_UPDATE`.
+
+### Active imports
+
+- Each running import has an `import_<importId>` record in `storage.session`. Never
+  put settings in it: they include the OAuth secret.
+- Every change to tab or import state goes through `serialize()` in the worker.
+  Never hold that queue for the length of an import.
+- A tab stays `uploading` through reloads and hash changes, and returns to it when
+  the user comes back to that model. The same model can't be imported twice at once
+  from one tab.
+- A record whose import is no longer running is reported as interrupted, never
+  retried, since some files may already be in Manyfold.
 
 ### Message contract
 
@@ -54,9 +86,13 @@ Message types handled by the background:
 | Type             | From            | Payload                              | Returns                |
 |------------------|-----------------|--------------------------------------|------------------------|
 | `GET_PAGE_STATE` | popup           | `{ tabId }`                          | state object           |
-| `START_UPLOAD`   | popup           | `{ modelData, tabId }`               | `{ success, ... }`     |
-| `SCRAPE_RESULT`  | content script  | `{ modelData, error? }`              | —                      |
+| `START_UPLOAD`   | popup           | `{ modelData, tabId }`               | `{ success, ... }`, a `duplicate` state, or `{ accepted }` |
+| `RESCAN_TAB`     | popup           | `{ tabId }`                          | —                      |
+| `SCRAPE_RESULT`  | content script  | `{ modelData, error?, needsReload? }` | —                     |
+| `IMPORT_PROGRESS` | offscreen      | `{ importId, tabId, progress }`      | —                      |
+| `IMPORT_FINISHED` | offscreen      | `{ importId, tabId, state }`         | —                      |
 | `STATE_UPDATE`   | background→popup| `{ tabId, state }`                   | —                      |
+| `RUN_IMPORT`     | background→offscreen | `{ target: "offscreen", importId, tabId, modelData, settings }` | `{ received: true }` |
 
 The popup must pass `tabId` explicitly because messages from extension pages
 don't carry `sender.tab` — only messages from content scripts do.
@@ -66,9 +102,11 @@ don't carry `sender.tab` — only messages from content scripts do.
 ```
 { status: "idle" }
 { status: "ready",     modelData }
-{ status: "uploading", progress, modelData }
-{ status: "duplicate", existingUrl, modelData, downloadedFiles }
+{ status: "needs_reload" }
+{ status: "uploading", importId, progress, modelData }
+{ status: "duplicate", existingUrl, modelData }
 { status: "done",      modelUrl }
+{ status: "partial",   imported, total, failed, collectionUrl }
 { status: "error",     error }
 ```
 
@@ -177,15 +215,22 @@ a new view, follow this pattern or it'll render blank.
 
 ## Testing workflow
 
-There is no automated test suite. The dev loop is:
+`npm test` runs the Vitest suite, which fakes `browser.*` and the network.
+`test/service-worker.test.js` covers the Firefox path and
+`test/service-worker.chrome.test.js` the Chrome one. The manual loop is:
 
-1. Make changes.
-2. In Firefox: `about:debugging` → **This Firefox** → **Reload** on the extension.
+1. Run `npm run dev:firefox` or `npm run dev:chrome`. `scripts/dev.js` opens a kept,
+   separate profile through web-ext and reloads the extension when code changes.
+   Cloudflare can block MakerWorld in browsers driven by automation (Marionette, CDP), so
+   a person has to do the logged-in checks in these windows.
+2. Make changes. A reload interrupts a running import.
 3. Navigate to a Makerworld model page (e.g. `makerworld.com/en/models/1888017-...`).
 4. Open browser console (F12) to see `[Manyfold]` log lines from the scraper.
 5. Click the toolbar icon. Watch the popup state.
 6. For background-worker logs: in `about:debugging`, click **Inspect** on the
-   extension to open the background script's DevTools.
+   extension to open the background script's DevTools. In Chrome, use the links on
+   the extension's card. An open worker inspector keeps the worker alive, so close it
+   when testing long uploads.
 
 ### Debugging with Chrome MCP (if available)
 
@@ -220,7 +265,9 @@ URLs at `?` to see just the path structure.
 2. Produce the normalized `ModelData` object and call `reportModelData(...)`.
 3. Add the site's URL pattern to `manifest.json` content_scripts.
 4. Add the site's host to `host_permissions`.
-5. If the site's API needs more than session cookies, document why in this file.
+5. Extend `designIdOf` in `background/active-imports.js` to recognise the site's model
+   URLs. Without it, a reload mid-import offers Send again.
+6. If the site's API needs more than session cookies, document why in this file.
 
 ## Open follow-ups
 

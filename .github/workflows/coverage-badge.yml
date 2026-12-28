@@ -1,0 +1,51 @@
+# Publishes the coverage percentage behind the README badge. Buildkite runs the
+# real CI; this lives on GitHub Actions because its built-in token can push the
+# result, so the private runners need no write access to the repo.
+name: Coverage badge
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: coverage-badge
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Keep the write token away from npm packages; only the last step gets it
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - run: npm run test:coverage -- --coverage.reporter=json-summary
+      - name: Write badge data
+        run: |
+          jq '.total.lines.pct | {
+            schemaVersion: 1,
+            label: "coverage",
+            message: "\(floor)%",
+            color: (if . >= 90 then "brightgreen" elif . >= 75 then "yellow" else "red" end)
+          }' coverage/coverage-summary.json > coverage/badge.json
+          cat coverage/badge.json
+      # The badges branch holds only this file, as a single commit replaced each time.
+      # [skip ci] stops Buildkite from building it: it has no pipeline.
+      - name: Publish to the badges branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          blob=$(git hash-object -w coverage/badge.json)
+          tree=$(printf '100644 blob %s\tcoverage.json\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" -m "chore: update coverage badge [skip ci]")
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$commit:refs/heads/badges"

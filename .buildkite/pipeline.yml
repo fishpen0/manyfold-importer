@@ -17,3 +17,29 @@ steps:
       export npm_config_registry="$${pnpm_config_registry:-https://registry.npmjs.org/}"
       npm ci
       npm test
+
+  # Signs the extension so regular Firefox keeps it installed. Unlisted: it gets no
+  # store page. Mozilla takes each version once, so raise it in manifest.json first.
+  - block: ":firefox: Sign with Mozilla"
+    key: approve-signing
+    depends_on: test
+    if: build.branch == "main" && build.pull_request.id == null
+    prompt: "Uploads the version in manifest.json to Mozilla. Each version can be signed only once."
+    blocked_state: passed
+
+  # Needs the Buildkite secrets WEB_EXT_API_KEY (JWT issuer) and WEB_EXT_API_SECRET,
+  # with an access policy that allows only this pipeline's main branch.
+  - label: ":firefox: sign"
+    key: sign
+    depends_on: approve-signing
+    if: build.branch == "main" && build.pull_request.id == null
+    image: node:26-trixie
+    # Mozilla may take 5 minutes to validate and 15 to approve (web-ext's limits)
+    timeout_in_minutes: 30
+    command: |
+      export npm_config_registry="$${pnpm_config_registry:-https://registry.npmjs.org/}"
+      WEB_EXT_API_KEY="$$(buildkite-agent secret get WEB_EXT_API_KEY)"
+      WEB_EXT_API_SECRET="$$(buildkite-agent secret get WEB_EXT_API_SECRET)"
+      export WEB_EXT_API_KEY WEB_EXT_API_SECRET
+      npm run sign:firefox
+    artifact_paths: "web-ext-artifacts/*.xpi"

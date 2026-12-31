@@ -6,7 +6,8 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "dev:firefox": "node scripts/dev.js firefox",
-    "dev:chrome": "node scripts/dev.js chrome"
+    "dev:chrome": "node scripts/dev.js chrome",
+    "sign:firefox": "npx --yes web-ext@10.10.0 sign --channel unlisted --ignore-files \"test/**\" \"docs/**\" \"scripts/**\" \"coverage/**\" \"*.md\" \"package*.json\" \"renovate.json\" \"vitest.config.js\""
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^5.0.0",

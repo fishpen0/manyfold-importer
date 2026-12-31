@@ -17,3 +17,23 @@ steps:
       export npm_config_registry="$${pnpm_config_registry:-https://registry.npmjs.org/}"
       npm ci
       npm test
+
+  # Signs every main build so regular Firefox keeps it installed. Unlisted: it gets no
+  # store page. Mozilla takes each version once, so the build number is added to it.
+  # Needs the Buildkite secrets WEB_EXT_API_KEY (JWT issuer) and WEB_EXT_API_SECRET,
+  # with an access policy that allows only this pipeline's main branch.
+  - label: ":firefox: sign"
+    key: sign
+    depends_on: test
+    if: build.branch == "main" && build.pull_request.id == null
+    image: node:26-trixie
+    # Mozilla may take 5 minutes to validate and 15 to approve (web-ext's limits)
+    timeout_in_minutes: 30
+    command: |
+      export npm_config_registry="$${pnpm_config_registry:-https://registry.npmjs.org/}"
+      WEB_EXT_API_KEY="$$(buildkite-agent secret get WEB_EXT_API_KEY)"
+      WEB_EXT_API_SECRET="$$(buildkite-agent secret get WEB_EXT_API_SECRET)"
+      export WEB_EXT_API_KEY WEB_EXT_API_SECRET
+      sed -i "s/\"version\": \"[^\"]*/&.$$BUILDKITE_BUILD_NUMBER/" manifest.json
+      npm run sign:firefox
+    artifact_paths: "web-ext-artifacts/*.xpi"
